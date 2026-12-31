@@ -11923,6 +11923,92 @@ def test_optimize_compaction_options_sync(mem_db: DBConnection):
         table.optimize(compaction_options={"target_rows_per_fragment": 0})
 
 
+def test_optimize_drains_frag_reuse_index(tmp_path):
+    """Regression test for OSS-4019 / lancedb#6760 (p6.py and p5.py)."""
+    db = lancedb.connect(
+        tmp_path,
+        storage_options={"new_table_enable_stable_row_ids": "true"},
+    )
+
+    def make_rows(start: int, count: int):
+        return pa.table(
+            {
+                "id": pa.array(list(range(start, start + count)), pa.int32()),
+                "text": pa.array(
+                    [f"doc tok{i} shared" for i in range(start, start + count)],
+                    pa.string(),
+                ),
+            }
+        )
+
+    def fri_versions(tbl) -> int:
+        fri_stats = tbl.to_lance().stats.index_stats("__lance_frag_reuse")
+        if fri_stats is None:
+            return 0
+        return fri_stats.get("num_versions", 0)
+
+    # p6.py: deferred compaction -> appends -> optimize_indices() -> default optimize()
+    t = db.create_table("p6", make_rows(0, 60))
+    t.add(make_rows(60, 60))
+    t.create_index("id", config=BTree())
+    t.create_index("text", config=FTS())
+
+    deferred = t.optimize(
+        compaction_options={
+            "target_rows_per_fragment": 1000,
+            "defer_index_remap": True,
+        }
+    )
+    assert deferred.compaction.fragments_removed > 0
+    assert fri_versions(t) == 0
+
+    for s in range(3):
+        t.add(make_rows(2000 + s * 50, 50))
+    t.optimize_indices()
+    assert fri_versions(t) == 0
+
+    eager = t.optimize()
+    assert eager.compaction.fragments_removed > 0
+    assert fri_versions(t) == 0
+    assert t.count_rows("id = 2010") == 1
+    assert t.search("tok100", query_type="fts").limit(3).to_arrow()["id"].to_pylist() == [100]
+
+    # Direct recovery from an undrained FRI created outside optimize_indices():
+    t_direct = db.create_table("direct_zero_new_rows", make_rows(0, 60))
+    t_direct.add(make_rows(60, 60))
+    t_direct.create_index("id", config=BTree())
+    t_direct.create_index("text", config=FTS())
+    t_direct.to_lance().optimize.compact_files(
+        target_rows_per_fragment=1000,
+        defer_index_remap=True,
+    )
+    t_direct.checkout_latest()
+    assert fri_versions(t_direct) > 0
+    # Delete 30/120 rows (25% > 10% threshold) so eager compaction has real
+    # deletion-materialization work with zero new rows appended.
+    t_direct.delete("id < 30")
+    direct = t_direct.optimize()
+    assert direct.compaction.fragments_removed > 0
+    assert fri_versions(t_direct) == 0
+    assert t_direct.count_rows("id = 75") == 1
+    assert t_direct.count_rows("id = 10") == 0
+    assert t_direct.search("tok75", query_type="fts").limit(3).to_arrow()["id"].to_pylist() == [75]
+
+    # p5.py: repeated deferred optimize() must keep FRI drained (not grow 1->2->3)
+    for round_idx in range(3):
+        base = 5000 + round_idx * 200
+        t.add(make_rows(base, 40))
+        t.add(make_rows(base + 40, 40))
+        stats = t.optimize(
+            compaction_options={
+                "target_rows_per_fragment": 1000,
+                "defer_index_remap": True,
+            }
+        )
+        assert stats.compaction.fragments_removed > 0
+        assert fri_versions(t) == 0
+
+
 @pytest.mark.parametrize("option", ["max_source_rows", "max_source_bytes"])
 @pytest.mark.asyncio
 async def test_optimize_compaction_source_limits(
